@@ -8,6 +8,9 @@
 #include <linux/fs.h>
 #include <linux/uaccess.h>
 #include <linux/string.h>
+#include <linux/slab.h>
+#include <linux/kref.h>
+#include <linux/workqueue.h>
 
 /* PCF8574 pin mapping */
 #define LCD_RS			0x01
@@ -23,17 +26,19 @@
 #define LCD_DISPLAY_ON		0x0C
 #define LCD_FUNC_4BIT_2L	0x28
 
+#define LCD_MAX_TEXT		1024
+
 struct lcd_data {
 	struct i2c_client *client;
 	u8 backlight;
 	struct miscdevice mdev;
 	struct mutex lock;
-    char *text; 
-    size_t len;
-    size_t pos;
-    struct delayed_work work;
-    struct kref ref;
-    bool removed;
+	char *text;
+	size_t len;
+	size_t pos;
+	struct delayed_work work;
+	struct kref ref;
+	bool removed;
 };
 
 static int write_raw(struct lcd_data *data, u8 val)
@@ -78,6 +83,14 @@ static int lcd_cmd(struct lcd_data *data, u8 cmd)
 static int lcd_char(struct lcd_data *data, char c)
 {
 	return write_byte(data, c, LCD_RS);
+}
+
+static void lcd_free(struct kref *ref)
+{
+	struct lcd_data *lcd = container_of(ref, struct lcd_data, ref);
+
+	kfree(lcd->text);
+	kfree(lcd);
 }
 
 static int lcd_init(struct lcd_data *data)
@@ -125,19 +138,78 @@ static int lcd_init(struct lcd_data *data)
 	return lcd_cmd(data, LCD_DISPLAY_ON);
 }
 
+static int lcd_clear(struct lcd_data *data)
+{
+	return 0;
+}
+
+static void lcd_scroll(struct work_struct *w)
+{
+}
+
 static ssize_t lcd_write(struct file *file, const char __user *ubuf,
 			 size_t count, loff_t *ppos)
 {
+	struct lcd_data *lcd = container_of(file->private_data,
+					    struct lcd_data, mdev);
+	char *buf;
+	char *old_buf;
+	size_t len = count;
+
+	if (count == 0)
+		return 0;
+
+	if (count > LCD_MAX_TEXT)
+		return -EINVAL;
+
+	buf = memdup_user_nul(ubuf, count);
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+
+	if (len && buf[len - 1] == '\n')
+		buf[--len] = '\0';
+
+	for (size_t i = 0; i < len; ++i) {
+		u8 c = buf[i];
+
+		if (c < 0x20 || c > 0x7E)
+			buf[i] = ' ';
+	}
+
+	mutex_lock(&lcd->lock);
+	if (lcd->removed) {
+		mutex_unlock(&lcd->lock);
+		kfree(buf);
+		return -ENODEV;
+	}
+
+	old_buf = lcd->text;
+	lcd->text = buf;
+	lcd->len = len;
+	lcd->pos = 0;
+	mutex_unlock(&lcd->lock);
+	kfree(old_buf);
+
 	return count;
 }
 
 static int lcd_open(struct inode *inode, struct file *file)
 {
-	return 0;
+	struct lcd_data *lcd = container_of(file->private_data,
+					    struct lcd_data, mdev);
+
+	kref_get(&lcd->ref);
+
+	return stream_open(inode, file);
 }
 
 static int lcd_release(struct inode *inode, struct file *file)
 {
+	struct lcd_data *lcd = container_of(file->private_data,
+					    struct lcd_data, mdev);
+
+	kref_put(&lcd->ref, lcd_free);
+
 	return 0;
 }
 
@@ -153,26 +225,33 @@ static int lcd_probe(struct i2c_client *client)
 	struct lcd_data *lcd;
 	int ret;
 
-	lcd = kzalloc(&client->dev, sizeof(*lcd), GFP_KERNEL);
+	lcd = kzalloc(sizeof(*lcd), GFP_KERNEL);
 	if (!lcd)
 		return -ENOMEM;
 
 	mutex_init(&lcd->lock);
+	INIT_DELAYED_WORK(&lcd->work, lcd_scroll);
 
 	lcd->mdev.minor = MISC_DYNAMIC_MINOR;
 	lcd->backlight = LCD_BL;
 	lcd->client = client;
 	lcd->mdev.name = "lcd";
 	lcd->mdev.fops = &lcd_fops;
+
 	ret = lcd_init(lcd);
-    if (ret)
-        return dev_err_probe(&client->dev, ret, "LCD init failed\n");
+	if (ret) {
+		kfree(lcd);
+		return dev_err_probe(&client->dev, ret, "LCD init failed\n");
+	}
 
 	i2c_set_clientdata(client, lcd);
+	kref_init(&lcd->ref);
 
 	ret = misc_register(&lcd->mdev);
-	if (ret)
+	if (ret) {
+		kfree(lcd);
 		return ret;
+	}
 
 	dev_info(&client->dev, "probed\n");
 	return 0;
@@ -183,6 +262,13 @@ static void lcd_remove(struct i2c_client *client)
 	struct lcd_data *lcd = i2c_get_clientdata(client);
 
 	misc_deregister(&lcd->mdev);
+
+	mutex_lock(&lcd->lock);
+	lcd->removed = true;
+	mutex_unlock(&lcd->lock);
+
+	cancel_delayed_work_sync(&lcd->work);
+	kref_put(&lcd->ref, lcd_free);
 
 	dev_info(&client->dev, "removed\n");
 }
