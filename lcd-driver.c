@@ -13,20 +13,26 @@
 #include <linux/workqueue.h>
 
 /* PCF8574 pin mapping */
-#define LCD_RS			0x01
-#define LCD_RW			0x02
-#define LCD_EN			0x04
-#define LCD_BL			0x08
+#define LCD_RS				0x01
+#define LCD_RW				0x02
+#define LCD_EN				0x04
+#define LCD_BL				0x08
 
 /* HD44780 commands */
-#define LCD_CLEAR		0x01
-#define LCD_HOME		0x02
+#define LCD_CLEAR			0x01
+#define LCD_HOME			0x02
 #define LCD_ENTRY_MODE		0x06
 #define LCD_DISPLAY_OFF		0x08
 #define LCD_DISPLAY_ON		0x0C
 #define LCD_FUNC_4BIT_2L	0x28
+#define LCD_SET_DDRAM		0x80
 
 #define LCD_MAX_TEXT		1024
+#define LCD_WIDTH			16
+
+static unsigned int scroll_ms = 300;
+module_param(scroll_ms, uint, 0644);
+MODULE_PARM_DESC(scroll_ms, "Scroll step in milliseconds");
 
 struct lcd_data {
 	struct i2c_client *client;
@@ -35,7 +41,7 @@ struct lcd_data {
 	struct mutex lock;
 	char *text;
 	size_t len;
-	size_t pos;
+	int pos;
 	struct delayed_work work;
 	struct kref ref;
 	bool removed;
@@ -140,11 +146,33 @@ static int lcd_init(struct lcd_data *data)
 
 static int lcd_clear(struct lcd_data *data)
 {
-	return 0;
+	return lcd_cmd(data, LCD_CLEAR);
 }
 
 static void lcd_scroll(struct work_struct *w)
 {
+	struct lcd_data *lcd = container_of(to_delayed_work(w), struct lcd_data, work);
+
+	mutex_lock(&lcd->lock);
+	if (lcd->removed) {
+		mutex_unlock(&lcd->lock);
+		return;
+	}
+
+	lcd_cmd(lcd, LCD_SET_DDRAM);
+
+	for (int i = 0; i < LCD_WIDTH; i++) {
+		int t = i - lcd->pos;
+		char c = (t >= 0 && t < (int)lcd->len) ? lcd->text[t] : ' ';
+		
+		lcd_char(lcd, c);
+	}
+
+	if (--lcd->pos < -(int)lcd->len)
+		lcd->pos = LCD_WIDTH;
+
+	schedule_delayed_work(&lcd->work, msecs_to_jiffies(max(scroll_ms, 100U)));
+	mutex_unlock(&lcd->lock);
 }
 
 static ssize_t lcd_write(struct file *file, const char __user *ubuf,
@@ -186,9 +214,10 @@ static ssize_t lcd_write(struct file *file, const char __user *ubuf,
 	old_buf = lcd->text;
 	lcd->text = buf;
 	lcd->len = len;
-	lcd->pos = 0;
+	lcd->pos = LCD_WIDTH;
 	mutex_unlock(&lcd->lock);
 	kfree(old_buf);
+	mod_delayed_work(system_wq, &lcd->work, 0);
 
 	return count;
 }
