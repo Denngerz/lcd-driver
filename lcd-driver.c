@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: GPL-2.0
 #include <linux/module.h>
 #include <linux/init.h>
 #include <linux/i2c.h>
@@ -29,6 +28,10 @@
 
 #define LCD_MAX_TEXT		1024
 #define LCD_WIDTH			16
+
+#define LCD_ACT_PREFIX		"action:"
+#define LCD_ACT_CLEAR		"action: clear"
+#define LCD_ACT_DISPLAY		"action: display "
 
 static unsigned int scroll_ms = 300;
 module_param(scroll_ms, uint, 0644);
@@ -159,12 +162,17 @@ static void lcd_scroll(struct work_struct *w)
 		return;
 	}
 
+	if (lcd->len == 0) {
+		lcd_clear(lcd);
+		goto out;
+	}
+
 	lcd_cmd(lcd, LCD_SET_DDRAM);
 
 	for (int i = 0; i < LCD_WIDTH; i++) {
 		int t = i - lcd->pos;
 		char c = (t >= 0 && t < (int)lcd->len) ? lcd->text[t] : ' ';
-		
+
 		lcd_char(lcd, c);
 	}
 
@@ -172,6 +180,7 @@ static void lcd_scroll(struct work_struct *w)
 		lcd->pos = LCD_WIDTH;
 
 	schedule_delayed_work(&lcd->work, msecs_to_jiffies(max(scroll_ms, 100U)));
+out:
 	mutex_unlock(&lcd->lock);
 }
 
@@ -196,6 +205,24 @@ static ssize_t lcd_write(struct file *file, const char __user *ubuf,
 
 	if (len && buf[len - 1] == '\n')
 		buf[--len] = '\0';
+
+	if (!strcmp(buf, LCD_ACT_CLEAR)) {
+		kfree(buf);
+		buf = NULL;
+		len = 0;
+	} else if (str_has_prefix(buf, LCD_ACT_DISPLAY)) {
+		size_t n = strlen(LCD_ACT_DISPLAY);
+
+		if (len == n) {
+			kfree(buf);
+			return -EINVAL;
+		}
+		memmove(buf, buf + n, len - n + 1);
+		len -= n;
+	} else if (str_has_prefix(buf, LCD_ACT_PREFIX)) {
+		kfree(buf);
+		return -EINVAL;
+	}
 
 	for (size_t i = 0; i < len; ++i) {
 		u8 c = buf[i];
