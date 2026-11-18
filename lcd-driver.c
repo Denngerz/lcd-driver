@@ -155,6 +155,7 @@ static int lcd_clear(struct lcd_data *data)
 static void lcd_scroll(struct work_struct *w)
 {
 	struct lcd_data *lcd = container_of(to_delayed_work(w), struct lcd_data, work);
+	int ret;
 
 	mutex_lock(&lcd->lock);
 	if (lcd->removed) {
@@ -163,17 +164,21 @@ static void lcd_scroll(struct work_struct *w)
 	}
 
 	if (lcd->len == 0) {
-		lcd_clear(lcd);
+		ret = lcd_clear(lcd);
 		goto out;
 	}
 
-	lcd_cmd(lcd, LCD_SET_DDRAM);
+	ret = lcd_cmd(lcd, LCD_SET_DDRAM);
+	if (ret)
+		goto out;
 
 	for (int i = 0; i < LCD_WIDTH; i++) {
 		int t = i - lcd->pos;
 		char c = (t >= 0 && t < (int)lcd->len) ? lcd->text[t] : ' ';
 
-		lcd_char(lcd, c);
+		ret = lcd_char(lcd, c);
+		if (ret)
+			goto out;
 	}
 
 	if (--lcd->pos < -(int)lcd->len)
@@ -181,6 +186,8 @@ static void lcd_scroll(struct work_struct *w)
 
 	schedule_delayed_work(&lcd->work, msecs_to_jiffies(max(scroll_ms, 100U)));
 out:
+	if (ret)
+		dev_err_ratelimited(&lcd->client->dev, "LCD write failed: %d\n", ret);
 	mutex_unlock(&lcd->lock);
 }
 
@@ -242,9 +249,9 @@ static ssize_t lcd_write(struct file *file, const char __user *ubuf,
 	lcd->text = buf;
 	lcd->len = len;
 	lcd->pos = LCD_WIDTH;
+	mod_delayed_work(system_wq, &lcd->work, 0);
 	mutex_unlock(&lcd->lock);
 	kfree(old_buf);
-	mod_delayed_work(system_wq, &lcd->work, 0);
 
 	return count;
 }
@@ -324,6 +331,9 @@ static void lcd_remove(struct i2c_client *client)
 	mutex_unlock(&lcd->lock);
 
 	cancel_delayed_work_sync(&lcd->work);
+
+	/* Work is stopped and can't be re-queued, so no lock needed */
+	lcd_clear(lcd);
 	kref_put(&lcd->ref, lcd_free);
 
 	dev_info(&client->dev, "removed\n");
